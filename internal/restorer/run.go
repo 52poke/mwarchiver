@@ -43,44 +43,16 @@ func (r *Runner) Run(ctx context.Context) error {
 		return err
 	}
 	fmt.Fprintf(r.Out, "Prepared restore configuration in %s\n", r.Options.StateDir)
-	if r.layout.SettingsBackup != "" {
-		if _, err := os.Stat(r.layout.SettingsBackup); err == nil {
-			fmt.Fprintf(r.Out, "Previous LocalSettings.php backup: %s\n", r.layout.SettingsBackup)
-		}
-	}
 
 	if r.Options.Target == TargetNew {
 		if err := r.startNewDatabase(ctx); err != nil {
 			return err
 		}
 	}
-	if r.Options.MediaWikiDir != "" {
-		services := []string{"memcached"}
-		if r.Options.Elasticsearch {
-			services = append(services, "elasticsearch")
-		}
-		services = append(services, "wiki-52poke")
-		if r.Options.EventBusURL != "" {
-			services = append(services, "kafka")
-		}
-		if err := r.compose(ctx, append([]string{"up", "-d", "--build"}, services...)...); err != nil {
+	services := r.Options.optionalServices()
+	if len(services) > 0 {
+		if err := r.compose(ctx, append([]string{"up", "-d"}, services...)...); err != nil {
 			return err
-		}
-		if err := r.updateCheckoutDependencies(ctx); err != nil {
-			return err
-		}
-	} else {
-		services := make([]string, 0, 2)
-		if r.Options.Elasticsearch {
-			services = append(services, "elasticsearch")
-		}
-		if r.Options.EventBusURL != "" {
-			services = append(services, "kafka")
-		}
-		if len(services) > 0 {
-			if err := r.compose(ctx, append([]string{"up", "-d"}, services...)...); err != nil {
-				return err
-			}
 		}
 	}
 	if r.Options.Elasticsearch {
@@ -89,7 +61,7 @@ func (r *Runner) Run(ctx context.Context) error {
 		}
 	}
 	if r.Options.EventBusURL != "" {
-		if err := r.waitForService(ctx, "Kafka", "kafka", "/opt/bitnami/kafka/bin/kafka-topics.sh", "--bootstrap-server", "localhost:9092", "--list"); err != nil {
+		if err := r.waitForService(ctx, "NATS JetStream", "nats", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8222/healthz?js-enabled-only=true"); err != nil {
 			return err
 		}
 	}
@@ -151,10 +123,8 @@ func (r *Runner) Run(ctx context.Context) error {
 		fmt.Fprintln(r.Out, "The Elasticsearch index was deferred. Run `mwarchiver restore rebuild-search-index` when needed.")
 	}
 
-	if r.Options.MediaWikiDir == "" {
-		if err := r.compose(ctx, "up", "-d", "mediawiki"); err != nil {
-			return err
-		}
+	if err := r.compose(ctx, "up", "-d", "mediawiki"); err != nil {
+		return err
 	}
 
 	fmt.Fprintf(r.Out, "\nLocal wiki: %s\n", r.Options.WikiURL())
@@ -169,7 +139,7 @@ func (r *Runner) Run(ctx context.Context) error {
 var importReportPattern = regexp.MustCompile(`^(\d+) \((?:[0-9.]+) pages/sec`)
 
 func (r *Runner) runImportDump(ctx context.Context, totalPages int64) error {
-	composeArgs := r.maintenanceComposeArgs(r.importDumpArgs()...)
+	composeArgs := maintenanceComposeArgs(r.importDumpArgs()...)
 	command := r.composeCommand(ctx, composeArgs...)
 	command.Stdout = r.Out
 	stderr, err := command.StderrPipe()
@@ -326,21 +296,6 @@ func (r *Runner) mediaWikiInstallArgs() []string {
 	}
 }
 
-func (r *Runner) updateCheckoutDependencies(ctx context.Context) error {
-	fmt.Fprintln(r.Out, "Updating checkout Composer dependencies")
-	if err := r.maintenance(
-		ctx,
-		"composer", "update",
-		"--no-dev",
-		"--ignore-platform-req=ext-calendar",
-		"--ignore-platform-req=ext-intl",
-		"--with-all-dependencies",
-	); err != nil {
-		return fmt.Errorf("update checkout Composer dependencies: %w", err)
-	}
-	return nil
-}
-
 func (r *Runner) createAdmin(ctx context.Context) error {
 	const script = `exec php maintenance/run.php createAndPromote --force --sysop --bureaucrat --interface-admin --reason="Created by mwarchiver restore" "$1" "$(cat /run/secrets/mediawiki-admin-password)"`
 	if err := r.maintenance(ctx, "sh", "-euc", script, "mwarchiver-admin", r.Options.AdminUser); err != nil {
@@ -405,17 +360,14 @@ func (r *Runner) oauthClientArgs() []string {
 }
 
 func (r *Runner) maintenance(ctx context.Context, args ...string) error {
-	return r.compose(ctx, r.maintenanceComposeArgs(args...)...)
+	return r.compose(ctx, maintenanceComposeArgs(args...)...)
 }
 
 func (r *Runner) maintenanceCapture(ctx context.Context, output io.Writer, args ...string) error {
-	return r.composeCapture(ctx, output, r.maintenanceComposeArgs(args...)...)
+	return r.composeCapture(ctx, output, maintenanceComposeArgs(args...)...)
 }
 
-func (r *Runner) maintenanceComposeArgs(args ...string) []string {
-	if r.Options.MediaWikiDir != "" {
-		return append([]string{"exec", "-T", "--user", "www-data", "wiki-52poke"}, args...)
-	}
+func maintenanceComposeArgs(args ...string) []string {
 	return append([]string{"run", "--rm", "--no-deps", "--user", "www-data", "maintenance"}, args...)
 }
 
@@ -445,10 +397,6 @@ func (r *Runner) composeCapture(ctx context.Context, output io.Writer, args ...s
 }
 
 func (r *Runner) composeCommand(ctx context.Context, args ...string) *exec.Cmd {
-	base := []string{"compose", "--project-name", r.Options.ProjectName}
-	if r.layout.BaseComposePath != "" {
-		base = append(base, "--file", r.layout.BaseComposePath)
-	}
-	base = append(base, "--file", r.layout.ComposePath)
+	base := []string{"compose", "--project-name", r.Options.ProjectName, "--file", r.layout.ComposePath}
 	return exec.CommandContext(ctx, r.Options.ContainerCLI, append(base, args...)...)
 }

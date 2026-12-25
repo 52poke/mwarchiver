@@ -43,12 +43,13 @@ Start the interactive workflow with a `.xml`, `.xml.gz`, `.xml.bz2`, or `.xml.7z
 mwarchiver restore /absolute/path/to/52poke-YYYY.MM.DD.xml.gz
 ```
 
-The workflow lets you choose:
+The wiki and maintenance commands use `ghcr.io/52poke/mediawiki:latest` by default. Use `--image` to select another compatible image. The workflow writes `LocalSettings.php` to the restore state directory and mounts it read-only in both containers.
+
+### Restore options
 
 - A new MariaDB database and MediaWiki tables, or an existing database.
-- A local `52poke/mediawiki` checkout, or the published `ghcr.io/52poke/mediawiki:latest` image.
 - Optional persistent Elasticsearch/CirrusSearch support.
-- An optional [Timburr](https://github.com/52poke/timburr)/EventBus endpoint. Enabling it also starts a local Kafka broker for Timburr.
+- An optional [Timburr](https://github.com/52poke/timburr) HTTP endpoint for EventBus and a persistent NATS JetStream server.
 - Optional OAuth support and an approved OAuth 1.0a development client.
 
 An administrator account is always created or updated.
@@ -63,39 +64,28 @@ mwarchiver restore rebuild-links
 
 If content import has completed but a later stage such as OAuth client creation fails, retry the restore with the same configuration and `--skip-import`; the existing page and revision data is left untouched.
 
-### Using a MediaWiki checkout
-
-When a checkout is selected, the generated stack layers on its devcontainer Compose configuration. The devcontainer owns the wiki build and disposable Memcached service. `mwarchiver` owns MariaDB and optional Elasticsearch and Kafka because those services have persistent data.
-
-Before initializing or importing the database, `mwarchiver` updates the checkout's Composer dependencies as `www-data`. The checkout image maps that account to the invoking user's UID and GID so generated `vendor` files remain editable on the host.
-
-The workflow creates `LocalSettings.php` in the checkout and wires the selected services. An existing `LocalSettings.php` is not replaced without confirmation or `--force-settings`; its original contents are backed up privately under the restore state directory before replacement.
-
 Elasticsearch indexing is a separate, potentially long-running stage. After importing content and preferably rebuilding derived links, create or replace the CirrusSearch index with:
 
 ```bash
 mwarchiver restore rebuild-search-index
 ```
 
-### Using the published MediaWiki image
+### Connecting Timburr
 
-Without a checkout, the generated stack uses `ghcr.io/52poke/mediawiki:latest` and a minimal local configuration. Object storage, SMTP, Redis, and other credential-dependent production services are not configured.
+Set `--eventbus-url` to the HTTP endpoint of a separately running Timburr instance, as seen from the MediaWiki container. This starts NATS with JetStream enabled and publishes port `4222` on `--bind-address`. If Timburr runs on the host and you keep the default bind address, use `nats://localhost:4222` for Timburr’s `nats.url`. By default, Timburr creates the `WIKI_EVENTS` stream for `wiki.>` subjects.
 
 ### Non-interactive examples
 
-Create a new database using a checkout, Elasticsearch, EventBus, and OAuth:
+Create a new database with Elasticsearch, EventBus, and OAuth enabled.
 
 ```bash
 mwarchiver restore /absolute/path/to/dump.xml.gz \
   --non-interactive \
   --target new \
-  --bind-address 192.0.2.25 \
-  --mediawiki-dir /absolute/path/to/mediawiki \
   --elasticsearch \
   --eventbus-url http://host.docker.internal:5001 \
   --oauth \
-  --oauth-callback http://localhost:3000/oauth/callback \
-  --force-settings
+  --oauth-callback http://localhost:3000/oauth/callback
 ```
 
 Import into an existing database by supplying credentials through a file. The database host must be reachable from the MediaWiki container; on Linux, `host.docker.internal` is configured automatically:
@@ -132,7 +122,9 @@ mwarchiver restore rebuild-links  # populates deferred link/category tables
 mwarchiver restore rebuild-search-index  # creates/populates the CirrusSearch index
 ```
 
-Use the same `--state-dir` with these commands if the restore was prepared in a non-default location. MariaDB, Elasticsearch, and Kafka named volumes persist across `down` and `up`, and `up` restarts the exact services recorded in the saved state.
+Use the same `--state-dir` with these commands if the restore was prepared in a non-default location. MariaDB, Elasticsearch, and NATS named volumes persist across `down` and `up`, and `up` restarts the exact services recorded in the saved state.
+
+If an older stack uses services that are no longer supported, run `mwarchiver restore down` with the previous version. Regenerate the stack with `--prepare-only` using the same dump, state directory, project name, and database settings, then run `mwarchiver restore up`. This reuses the existing database without repeating the XML import.
 
 The generated administrator password is stored in `.local/restore/mediawiki-admin-password`. OAuth credentials, when requested, are written once to `.local/restore/oauth-client.json`. MediaWiki's OAuth maintenance utility requires callback-prefix mode, so the configured callback URL is treated as an allowed URL prefix. Generated secrets are mounted with Compose secrets and are not embedded in `LocalSettings.php`.
 

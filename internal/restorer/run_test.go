@@ -10,16 +10,9 @@ import (
 func TestMaintenanceComposeArgsUseWWWData(t *testing.T) {
 	t.Parallel()
 
-	checkout := Runner{Options: Options{MediaWikiDir: "/checkout"}}
-	wantCheckout := []string{"exec", "-T", "--user", "www-data", "wiki-52poke", "php", "maintenance/run.php"}
-	if got := checkout.maintenanceComposeArgs("php", "maintenance/run.php"); !slices.Equal(got, wantCheckout) {
-		t.Fatalf("checkout maintenance arguments = %#v, want %#v", got, wantCheckout)
-	}
-
-	image := Runner{}
-	wantImage := []string{"run", "--rm", "--no-deps", "--user", "www-data", "maintenance", "php", "maintenance/run.php"}
-	if got := image.maintenanceComposeArgs("php", "maintenance/run.php"); !slices.Equal(got, wantImage) {
-		t.Fatalf("image maintenance arguments = %#v, want %#v", got, wantImage)
+	want := []string{"run", "--rm", "--no-deps", "--user", "www-data", "maintenance", "php", "maintenance/run.php"}
+	if got := maintenanceComposeArgs("php", "maintenance/run.php"); !slices.Equal(got, want) {
+		t.Fatalf("image maintenance arguments = %#v, want %#v", got, want)
 	}
 }
 

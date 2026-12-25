@@ -5,7 +5,6 @@ import (
 	"net"
 	"net/url"
 	"os"
-	"os/user"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -23,7 +22,6 @@ type Options struct {
 	DumpPath                string
 	StateDir                string
 	Target                  Target
-	MediaWikiDir            string
 	Image                   string
 	ContainerCLI            string
 	ProjectName             string
@@ -45,12 +43,9 @@ type Options struct {
 	OAuthVersion            string
 	OAuthCallbackURL        string
 	OAuthGrants             []string
-	ForceSettings           bool
 	SkipImport              bool
 	UpdateLinksDuringImport bool
 	ImportSkipTo            int
-	HostUID                 string
-	HostGID                 string
 }
 
 func (o *Options) Normalize() error {
@@ -138,38 +133,6 @@ func (o *Options) Normalize() error {
 	if err != nil {
 		return fmt.Errorf("resolve state directory: %w", err)
 	}
-	if o.MediaWikiDir != "" {
-		o.MediaWikiDir, err = filepath.Abs(o.MediaWikiDir)
-		if err != nil {
-			return fmt.Errorf("resolve MediaWiki checkout: %w", err)
-		}
-		for _, path := range []string{
-			filepath.Join(o.MediaWikiDir, "maintenance", "run.php"),
-			filepath.Join(o.MediaWikiDir, ".devcontainer", "Dockerfile"),
-			filepath.Join(o.MediaWikiDir, ".devcontainer", "docker-compose.yml"),
-			filepath.Join(o.MediaWikiDir, "docker", "nginx.conf"),
-		} {
-			if _, err := os.Stat(path); err != nil {
-				return fmt.Errorf("%s is not a usable 52poke/mediawiki checkout: %w", o.MediaWikiDir, err)
-			}
-		}
-		if o.HostUID == "" || o.HostGID == "" {
-			currentUser, err := user.Current()
-			if err != nil {
-				return fmt.Errorf("resolve current user for checkout permissions: %w", err)
-			}
-			if o.HostUID == "" {
-				o.HostUID = currentUser.Uid
-			}
-			if o.HostGID == "" {
-				o.HostGID = currentUser.Gid
-			}
-		}
-		positiveID := regexp.MustCompile(`^[1-9][0-9]*$`)
-		if !positiveID.MatchString(o.HostUID) || !positiveID.MatchString(o.HostGID) {
-			return fmt.Errorf("checkout restore requires a non-root user with numeric UID and GID")
-		}
-	}
 	if o.Target == TargetNew {
 		o.DBHost = "mariadb"
 	} else {
@@ -210,10 +173,6 @@ func (o Options) WikiURL() string {
 
 func (o Options) PortBinding(hostPort, containerPort int) string {
 	return net.JoinHostPort(o.BindAddress, strconv.Itoa(hostPort)) + ":" + strconv.Itoa(containerPort)
-}
-
-func (o Options) ExternalHostPort(port int) string {
-	return net.JoinHostPort(o.publicHost(), strconv.Itoa(port))
 }
 
 func (o Options) publicHost() string {

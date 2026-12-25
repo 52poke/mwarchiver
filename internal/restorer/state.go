@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -16,44 +17,41 @@ import (
 const stateVersion = 1
 
 type State struct {
-	Version         int      `json:"version"`
-	ContainerCLI    string   `json:"container_cli"`
-	ProjectName     string   `json:"project_name"`
-	BaseComposePath string   `json:"base_compose_path,omitempty"`
-	ComposePath     string   `json:"compose_path"`
-	Services        []string `json:"services"`
-	BindAddress     string   `json:"bind_address,omitempty"`
-	Port            int      `json:"port"`
+	Version      int      `json:"version"`
+	ContainerCLI string   `json:"container_cli"`
+	ProjectName  string   `json:"project_name"`
+	ComposePath  string   `json:"compose_path"`
+	Services     []string `json:"services"`
+	BindAddress  string   `json:"bind_address,omitempty"`
+	Port         int      `json:"port"`
 }
 
-func stateFor(o Options, layout Layout) State {
-	services := make([]string, 0, 6)
-	if o.Target == TargetNew {
-		services = append(services, "mariadb")
-	}
-	if o.MediaWikiDir != "" {
-		services = append(services, "memcached")
-	}
+func (o Options) optionalServices() []string {
+	var services []string
 	if o.Elasticsearch {
 		services = append(services, "elasticsearch")
 	}
-	if o.MediaWikiDir != "" {
-		services = append(services, "wiki-52poke")
-	} else {
-		services = append(services, "mediawiki")
-	}
 	if o.EventBusURL != "" {
-		services = append(services, "kafka")
+		services = append(services, "nats")
 	}
+	return services
+}
+
+func stateFor(o Options, layout Layout) State {
+	var services []string
+	if o.Target == TargetNew {
+		services = append(services, "mariadb")
+	}
+	services = append(services, o.optionalServices()...)
+	services = append(services, "mediawiki")
 	return State{
-		Version:         stateVersion,
-		ContainerCLI:    o.ContainerCLI,
-		ProjectName:     o.ProjectName,
-		BaseComposePath: layout.BaseComposePath,
-		ComposePath:     layout.ComposePath,
-		Services:        services,
-		BindAddress:     o.BindAddress,
-		Port:            o.Port,
+		Version:      stateVersion,
+		ContainerCLI: o.ContainerCLI,
+		ProjectName:  o.ProjectName,
+		ComposePath:  layout.ComposePath,
+		Services:     services,
+		BindAddress:  o.BindAddress,
+		Port:         o.Port,
 	}
 }
 
@@ -117,27 +115,19 @@ func RunLifecycle(ctx context.Context, stateDir string, action LifecycleAction, 
 	}
 	switch action {
 	case LifecycleUp:
-		args = append(args, "up", "-d")
-		args = append(args, state.Services...)
+		if err := state.start(ctx, args, out, errOut); err != nil {
+			return err
+		}
+		options := Options{BindAddress: state.BindAddress, Port: state.Port}
+		fmt.Fprintf(out, "Local wiki: %s\n", options.WikiURL())
+		return nil
 	case LifecycleDown:
-		// Intentionally omit --volumes: MariaDB, Elasticsearch, and Kafka data persist.
-		args = append(args, "down", "--remove-orphans")
+		return runStateCommand(ctx, state, append(args, "down", "--remove-orphans"), out, errOut)
 	case LifecycleStatus:
-		args = append(args, "ps")
+		return runStateCommand(ctx, state, append(args, "ps"), out, errOut)
 	default:
 		return fmt.Errorf("unknown lifecycle action %q", action)
 	}
-	command := exec.CommandContext(ctx, state.ContainerCLI, args...)
-	command.Stdout = out
-	command.Stderr = errOut
-	if err := command.Run(); err != nil {
-		return fmt.Errorf("%s %s: %w", state.ContainerCLI, strings.Join(args, " "), err)
-	}
-	if action == LifecycleUp {
-		options := Options{BindAddress: state.BindAddress, Port: state.Port}
-		fmt.Fprintf(out, "Local wiki: %s\n", options.WikiURL())
-	}
-	return nil
 }
 
 // RebuildLinks populates the derived tables intentionally skipped by the fast
@@ -152,10 +142,7 @@ func RebuildLinks(ctx context.Context, stateDir string, out, errOut io.Writer) e
 	if err != nil {
 		return err
 	}
-
-	upArgs := append(append([]string{}, base...), "up", "-d")
-	upArgs = append(upArgs, state.Services...)
-	if err := runStateCommand(ctx, state, upArgs, out, errOut); err != nil {
+	if err := state.start(ctx, base, out, errOut); err != nil {
 		return err
 	}
 
@@ -166,7 +153,7 @@ func RebuildLinks(ctx context.Context, stateDir string, out, errOut io.Writer) e
 		{"env", "MWARCHIVER_BULK_MAINTENANCE=1", "php", "maintenance/run.php", "runJobs"},
 	}
 	for _, maintenance := range commands {
-		args := append(append([]string{}, base...), state.maintenanceArgs(maintenance...)...)
+		args := slices.Concat(base, maintenanceComposeArgs(maintenance...))
 		if err := runStateCommand(ctx, state, args, out, errOut); err != nil {
 			return err
 		}
@@ -192,10 +179,7 @@ func RebuildSearchIndex(ctx context.Context, stateDir string, out, errOut io.Wri
 	if err != nil {
 		return err
 	}
-
-	upArgs := append(append([]string{}, base...), "up", "-d")
-	upArgs = append(upArgs, state.Services...)
-	if err := runStateCommand(ctx, state, upArgs, out, errOut); err != nil {
+	if err := state.start(ctx, base, out, errOut); err != nil {
 		return err
 	}
 	if err := waitForStateElasticsearch(ctx, state, base, out); err != nil {
@@ -209,7 +193,7 @@ func RebuildSearchIndex(ctx context.Context, stateDir string, out, errOut io.Wri
 		{"php", "maintenance/run.php", "extensions/CirrusSearch/maintenance/ForceSearchIndex.php", "--skipParse"},
 	}
 	for _, maintenance := range commands {
-		args := append(append([]string{}, base...), state.maintenanceArgs(maintenance...)...)
+		args := slices.Concat(base, maintenanceComposeArgs(maintenance...))
 		if err := runStateCommand(ctx, state, args, out, errOut); err != nil {
 			return err
 		}
@@ -242,30 +226,26 @@ func waitForStateElasticsearch(ctx context.Context, state State, base []string, 
 }
 
 func (state State) hasService(name string) bool {
+	return slices.Contains(state.Services, name)
+}
+
+func (state State) start(ctx context.Context, base []string, out, errOut io.Writer) error {
 	for _, service := range state.Services {
-		if service == name {
-			return true
+		switch service {
+		case "mariadb", "elasticsearch", "nats", "mediawiki":
+		default:
+			return fmt.Errorf("unsupported saved service %q: rerun restore with --prepare-only to regenerate the stack", service)
 		}
 	}
-	return false
+	args := slices.Concat(base, []string{"up", "-d"}, state.Services)
+	return runStateCommand(ctx, state, args, out, errOut)
 }
 
 func (state State) composeArgs() ([]string, error) {
 	if _, err := exec.LookPath(state.ContainerCLI); err != nil {
 		return nil, fmt.Errorf("find container CLI %q: %w", state.ContainerCLI, err)
 	}
-	args := []string{"compose", "--project-name", state.ProjectName}
-	if state.BaseComposePath != "" {
-		args = append(args, "--file", state.BaseComposePath)
-	}
-	return append(args, "--file", state.ComposePath), nil
-}
-
-func (state State) maintenanceArgs(args ...string) []string {
-	if state.BaseComposePath != "" {
-		return append([]string{"exec", "-T", "--user", "www-data", "wiki-52poke"}, args...)
-	}
-	return append([]string{"run", "--rm", "--no-deps", "--user", "www-data", "maintenance"}, args...)
+	return []string{"compose", "--project-name", state.ProjectName, "--file", state.ComposePath}, nil
 }
 
 func runStateCommand(ctx context.Context, state State, args []string, out, errOut io.Writer) error {

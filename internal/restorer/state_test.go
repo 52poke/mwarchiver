@@ -34,7 +34,7 @@ func TestStatePersistsConfiguredServices(t *testing.T) {
 	if state.ComposePath != layout.ComposePath {
 		t.Fatalf("compose path = %q", state.ComposePath)
 	}
-	want := "mariadb,elasticsearch,mediawiki,kafka"
+	want := "mariadb,elasticsearch,nats,mediawiki"
 	if got := strings.Join(state.Services, ","); got != want {
 		t.Fatalf("services = %q, want %q", got, want)
 	}
@@ -114,7 +114,17 @@ func TestLifecycleUpStartsRecordedServices(t *testing.T) {
 	}
 }
 
-func TestRebuildLinksUsesCheckoutMaintenanceContainer(t *testing.T) {
+func TestStartRejectsUnsupportedSavedService(t *testing.T) {
+	t.Parallel()
+	state := State{Services: []string{"mediawiki", "obsolete-broker"}}
+	var output bytes.Buffer
+	err := state.start(t.Context(), nil, &output, &output)
+	if err == nil || !strings.Contains(err.Error(), "--prepare-only") {
+		t.Fatalf("expected instructions to regenerate saved services, got %v", err)
+	}
+}
+
+func TestRebuildLinksUsesMaintenanceContainer(t *testing.T) {
 	t.Parallel()
 	root := t.TempDir()
 	cli := filepath.Join(root, "fake-compose")
@@ -126,13 +136,12 @@ func TestRebuildLinksUsesCheckoutMaintenanceContainer(t *testing.T) {
 		t.Fatal(err)
 	}
 	state := State{
-		Version:         stateVersion,
-		ContainerCLI:    cli,
-		ProjectName:     "restore-test",
-		BaseComposePath: filepath.Join(root, "devcontainer-compose.yaml"),
-		ComposePath:     filepath.Join(stateDir, "compose.yaml"),
-		Services:        []string{"mariadb", "wiki-52poke"},
-		Port:            8227,
+		Version:      stateVersion,
+		ContainerCLI: cli,
+		ProjectName:  "restore-test",
+		ComposePath:  filepath.Join(stateDir, "compose.yaml"),
+		Services:     []string{"mariadb", "mediawiki"},
+		Port:         8227,
 	}
 	if err := writeState(filepath.Join(stateDir, "state.json"), state); err != nil {
 		t.Fatal(err)
@@ -142,7 +151,7 @@ func TestRebuildLinksUsesCheckoutMaintenanceContainer(t *testing.T) {
 		t.Fatal(err)
 	}
 	args := output.String()
-	if !strings.Contains(args, "exec -T --user www-data wiki-52poke env MWARCHIVER_BULK_MAINTENANCE=1 php maintenance/run.php refreshLinks") {
+	if !strings.Contains(args, "run --rm --no-deps --user www-data maintenance env MWARCHIVER_BULK_MAINTENANCE=1 php maintenance/run.php refreshLinks") {
 		t.Fatalf("refreshLinks arguments = %q", args)
 	}
 	if !strings.Contains(args, "initSiteStats --update") || !strings.Contains(args, "runJobs") {

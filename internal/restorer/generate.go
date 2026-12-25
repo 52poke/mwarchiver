@@ -14,11 +14,9 @@ import (
 
 type Layout struct {
 	ComposePath      string
-	BaseComposePath  string
 	SettingsPath     string
 	AdminPassword    string
 	OAuthCredentials string
-	SettingsBackup   string
 	StatePath        string
 }
 
@@ -54,19 +52,12 @@ func Prepare(o Options) (Layout, error) {
 	}
 
 	settingsPath := filepath.Join(o.StateDir, "LocalSettings.php")
-	if o.MediaWikiDir != "" {
-		settingsPath = filepath.Join(o.MediaWikiDir, "LocalSettings.php")
-	}
 	settings, err := renderSettings(o)
 	if err != nil {
 		return Layout{}, err
 	}
-	settingsBackup := ""
-	if o.MediaWikiDir != "" {
-		settingsBackup = filepath.Join(o.StateDir, "checkout-LocalSettings.php.backup")
-	}
-	if err := writeSettings(settingsPath, settings, o.ForceSettings, o.MediaWikiDir != "", settingsBackup); err != nil {
-		return Layout{}, err
+	if err := writeAtomic(settingsPath, settings, 0o644); err != nil {
+		return Layout{}, fmt.Errorf("write LocalSettings.php: %w", err)
 	}
 
 	compose, err := renderCompose(o, settingsPath)
@@ -78,17 +69,10 @@ func Prepare(o Options) (Layout, error) {
 		return Layout{}, fmt.Errorf("write Compose configuration: %w", err)
 	}
 	layout := Layout{
-		ComposePath: composePath,
-		BaseComposePath: func() string {
-			if o.MediaWikiDir == "" {
-				return ""
-			}
-			return filepath.Join(o.MediaWikiDir, ".devcontainer", "docker-compose.yml")
-		}(),
+		ComposePath:      composePath,
 		SettingsPath:     settingsPath,
 		AdminPassword:    filepath.Join(o.StateDir, "mediawiki-admin-password"),
 		OAuthCredentials: filepath.Join(o.StateDir, "oauth-client.json"),
-		SettingsBackup:   settingsBackup,
 		StatePath:        filepath.Join(o.StateDir, "state.json"),
 	}
 	if err := writeState(layout.StatePath, stateFor(o, layout)); err != nil {
@@ -114,30 +98,6 @@ func ensureSecret(path string, size int) error {
 	hex.Encode(value, raw)
 	value[len(value)-1] = '\n'
 	return writeAtomic(path, value, 0o600)
-}
-
-func writeSettings(path string, data []byte, force, checkout bool, backupPath string) error {
-	current, err := os.ReadFile(path)
-	if err == nil {
-		if bytes.Equal(current, data) {
-			return nil
-		}
-		if checkout && !force {
-			return fmt.Errorf("%s already exists; inspect it and rerun with --force-settings to replace it", path)
-		}
-		if checkout {
-			if _, backupErr := os.Stat(backupPath); os.IsNotExist(backupErr) {
-				if err := writeAtomic(backupPath, current, 0o600); err != nil {
-					return fmt.Errorf("back up existing LocalSettings.php: %w", err)
-				}
-			} else if backupErr != nil {
-				return fmt.Errorf("inspect LocalSettings.php backup: %w", backupErr)
-			}
-		}
-	} else if !os.IsNotExist(err) {
-		return fmt.Errorf("read existing LocalSettings.php: %w", err)
-	}
-	return writeAtomic(path, data, 0o644)
 }
 
 func writeAtomic(path string, data []byte, mode os.FileMode) error {
@@ -264,12 +224,8 @@ foreach ( $localExtensions as $extension ) {
 		wfLoadExtension( $extension );
 	}
 }
-{{ if .MediaWikiDir }}
-$wgMainCacheType = CACHE_MEMCACHED;
-$wgMemCachedServers = [ 'memcached:11211' ];
-{{ else }}
+
 $wgMainCacheType = CACHE_NONE;
-{{ end }}
 {{ if .Elasticsearch }}
 if ( !$mwarchiverBulkMaintenance ) {
 	if ( !is_file( "$IP/extensions/Elastica/extension.json" ) || !is_file( "$IP/extensions/CirrusSearch/extension.json" ) ) {
@@ -368,38 +324,6 @@ const composeTemplate = `services:
     volumes:
       - mariadb-data:/var/lib/mysql
 {{ end }}
-{{ if .MediaWikiDir }}
-  wiki-52poke:
-    build:
-      args:
-        USER_ID: {{ yaml .HostUID }}
-        GROUP_ID: {{ yaml .HostGID }}
-    environment:
-      HOME: /home/www-data
-      COMPOSER_HOME: /home/www-data/.composer
-      MW_RESTORE: "1"
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-    ports: !override
-      - {{ yaml (portBinding .Options .Port 80) }}
-    secrets:
-      - mariadb-password
-      - mediawiki-admin-password
-      - mediawiki-secret-key
-    volumes:
-      - {{ yaml (printf "%s:/restore/input:ro,z" .DumpDir) }}
-    depends_on: !override
-      memcached:
-        condition: service_started
-{{ if .Elasticsearch }}
-      elasticsearch:
-        condition: service_healthy
-{{ end }}
-{{ if eq .Target "new" }}
-      mariadb:
-        condition: service_healthy
-{{ end }}
-{{ else }}
   mediawiki:
     image: {{ yaml .Image }}
     extra_hosts:
@@ -412,7 +336,7 @@ const composeTemplate = `services:
       - mediawiki-secret-key
     volumes:
       - {{ yaml (printf "%s:/home/52poke/wiki/LocalSettings.php:ro,z" .SettingsPath) }}
-{{ if or (eq .Target "new") .Elasticsearch }}
+{{ if or (eq .Target "new") .Elasticsearch .EventBusURL }}
     depends_on:
 {{ if eq .Target "new" }}
       mariadb:
@@ -420,6 +344,10 @@ const composeTemplate = `services:
 {{ end }}
 {{ if .Elasticsearch }}
       elasticsearch:
+        condition: service_healthy
+{{ end }}
+{{ if .EventBusURL }}
+      nats:
         condition: service_healthy
 {{ end }}
 {{ end }}
@@ -435,7 +363,6 @@ const composeTemplate = `services:
     volumes:
       - {{ yaml (printf "%s:/home/52poke/wiki/LocalSettings.php:ro,z" .SettingsPath) }}
       - {{ yaml (printf "%s:/restore/input:ro,z" .DumpDir) }}
-{{ end }}
 {{ if .Elasticsearch }}
   elasticsearch:
     image: {{ yaml .ElasticsearchImage }}
@@ -453,39 +380,27 @@ const composeTemplate = `services:
       - elasticsearch-data:/usr/share/elasticsearch/data
 {{ end }}
 {{ if .EventBusURL }}
-  kafka:
-    image: docker.io/bitnamilegacy/kafka:3.8.0
+  nats:
+    image: docker.io/library/nats:2.15.1-alpine
+    command: ["-js", "-sd", "/data", "-m", "8222"]
     ports:
-      - {{ yaml (portBinding .Options 9092 29092) }}
-    environment:
-      KAFKA_HEAP_OPTS: -Xmx256m -Xms256m
-      KAFKA_ENABLE_KRAFT: "yes"
-      KAFKA_CFG_PROCESS_ROLES: broker,controller
-      KAFKA_CFG_CONTROLLER_LISTENER_NAMES: CONTROLLER
-      KAFKA_CFG_LISTENERS: INTERNAL://:9092,EXTERNAL://:29092,CONTROLLER://:9093
-      KAFKA_CFG_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT
-      KAFKA_CFG_INTER_BROKER_LISTENER_NAME: INTERNAL
-      KAFKA_CFG_NODE_ID: "1"
-      KAFKA_CFG_CONTROLLER_QUORUM_VOTERS: 1@127.0.0.1:9093
-      KAFKA_CFG_ADVERTISED_LISTENERS: INTERNAL://kafka:9092,EXTERNAL://{{ .ExternalHostPort 9092 }}
-      KAFKA_CFG_LOG_RETENTION_HOURS: "24"
-      ALLOW_PLAINTEXT_LISTENER: "yes"
+      - {{ yaml (portBinding .Options 4222 4222) }}
     healthcheck:
-      test: ["CMD", "/opt/bitnami/kafka/bin/kafka-topics.sh", "--bootstrap-server", "localhost:9092", "--list"]
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8222/healthz?js-enabled-only=true"]
       interval: 2s
       timeout: 5s
       retries: 60
       start_period: 10s
     restart: unless-stopped
     volumes:
-      - kafka-data:/bitnami/kafka
+      - nats-data:/data
 {{ end }}
 
 {{ if or (eq .Target "new") .Elasticsearch .EventBusURL }}
 volumes:
 {{ if eq .Target "new" }}  mariadb-data:
 {{ end }}{{ if .Elasticsearch }}  elasticsearch-data:
-{{ end }}{{ if .EventBusURL }}  kafka-data:
+{{ end }}{{ if .EventBusURL }}  nats-data:
 {{ end }}{{ end }}
 secrets:
   mariadb-password:

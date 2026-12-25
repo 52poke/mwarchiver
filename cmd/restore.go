@@ -14,7 +14,6 @@ import (
 
 type restoreFlags struct {
 	target                  string
-	mediaWikiDir            string
 	image                   string
 	stateDir                string
 	containerCLI            string
@@ -37,7 +36,6 @@ type restoreFlags struct {
 	oauthVersion            string
 	oauthCallback           string
 	oauthGrants             []string
-	forceSettings           bool
 	nonInteractive          bool
 	prepareOnly             bool
 	skipImport              bool
@@ -50,18 +48,15 @@ func newRestoreCommand() *cobra.Command {
 	command := &cobra.Command{
 		Use:   "restore DUMP",
 		Short: "Restore a MediaWiki XML snapshot into a local wiki",
-		Long: `Restore a decrypted MediaWiki XML dump into either a new local database
-or an existing MediaWiki database. A 52poke/mediawiki checkout uses its
-devcontainer build and Memcached; otherwise the published
-ghcr.io/52poke/mediawiki image is used. Elasticsearch is an optional,
-persistent service managed by this restore workflow.`,
+		Long: `Restore a MediaWiki XML dump into a new local database or an existing
+MediaWiki database. The wiki and maintenance commands use the same
+container image. Optional services include Elasticsearch and NATS JetStream.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			options := restorer.Options{
 				DumpPath:                args[0],
 				StateDir:                flags.stateDir,
 				Target:                  restorer.Target(flags.target),
-				MediaWikiDir:            flags.mediaWikiDir,
 				Image:                   flags.image,
 				ContainerCLI:            flags.containerCLI,
 				ProjectName:             flags.projectName,
@@ -83,7 +78,6 @@ persistent service managed by this restore workflow.`,
 				OAuthVersion:            flags.oauthVersion,
 				OAuthCallbackURL:        flags.oauthCallback,
 				OAuthGrants:             flags.oauthGrants,
-				ForceSettings:           flags.forceSettings,
 				SkipImport:              flags.skipImport,
 				UpdateLinksDuringImport: flags.updateLinksDuringImport,
 				ImportSkipTo:            flags.importSkipTo,
@@ -99,22 +93,6 @@ persistent service managed by this restore workflow.`,
 			}
 			if err := options.Normalize(); err != nil {
 				return err
-			}
-			if options.MediaWikiDir != "" && !options.ForceSettings {
-				settingsPath := filepath.Join(options.MediaWikiDir, "LocalSettings.php")
-				if _, err := os.Stat(settingsPath); err == nil {
-					if !interactive {
-						return fmt.Errorf("%s exists; use --force-settings to replace it", settingsPath)
-					}
-					replace, err := promptBool(cmd, reader, "Replace the checkout's existing LocalSettings.php?", false)
-					if err != nil {
-						return err
-					}
-					if !replace {
-						return fmt.Errorf("restore cancelled without replacing LocalSettings.php")
-					}
-					options.ForceSettings = true
-				}
 			}
 			if options.Target == restorer.TargetExisting && interactive && !flags.prepareOnly {
 				proceed, err := promptBool(
@@ -135,15 +113,7 @@ persistent service managed by this restore workflow.`,
 					return err
 				}
 				fmt.Fprintf(cmd.OutOrStdout(), "Compose configuration: %s\n", layout.ComposePath)
-				if layout.BaseComposePath != "" {
-					fmt.Fprintf(cmd.OutOrStdout(), "Devcontainer Compose base: %s\n", layout.BaseComposePath)
-				}
 				fmt.Fprintf(cmd.OutOrStdout(), "LocalSettings.php: %s\n", layout.SettingsPath)
-				if layout.SettingsBackup != "" {
-					if _, err := os.Stat(layout.SettingsBackup); err == nil {
-						fmt.Fprintf(cmd.OutOrStdout(), "Previous LocalSettings.php backup: %s\n", layout.SettingsBackup)
-					}
-				}
 				return nil
 			}
 
@@ -159,8 +129,7 @@ persistent service managed by this restore workflow.`,
 	f := command.Flags()
 	command.PersistentFlags().StringVar(&flags.stateDir, "state-dir", filepath.Join(".local", "restore"), "generated configuration, secrets, and lifecycle state directory")
 	f.StringVar(&flags.target, "target", "new", "restore target: new or existing")
-	f.StringVar(&flags.mediaWikiDir, "mediawiki-dir", "", "path to a 52poke/mediawiki checkout")
-	f.StringVar(&flags.image, "image", "ghcr.io/52poke/mediawiki:latest", "MediaWiki image when no checkout is used")
+	f.StringVar(&flags.image, "image", "ghcr.io/52poke/mediawiki:latest", "MediaWiki container image")
 	f.StringVar(&flags.containerCLI, "container-cli", "docker", "container CLI with Compose support")
 	f.StringVar(&flags.projectName, "project-name", "mwarchiver-restore", "Compose project name")
 	f.StringVar(&flags.bindAddress, "bind-address", "127.0.0.1", "host IP address on which to publish restore services")
@@ -174,14 +143,13 @@ persistent service managed by this restore workflow.`,
 	f.StringVar(&flags.adminEmail, "admin-email", "admin@example.invalid", "administrator email (required for OAuth)")
 	f.BoolVar(&flags.elasticsearch, "elasticsearch", false, "enable persistent Elasticsearch and CirrusSearch")
 	f.StringVar(&flags.elasticsearchImage, "elasticsearch-image", "ghcr.io/52poke/52w-elasticsearch:latest", "Elasticsearch image")
-	f.StringVar(&flags.eventBusURL, "eventbus-url", "", "Timburr/EventBus HTTP endpoint; also enables local Kafka")
+	f.StringVar(&flags.eventBusURL, "eventbus-url", "", "Timburr/EventBus HTTP endpoint (starts local NATS JetStream)")
 	f.BoolVar(&flags.oauth, "oauth", false, "enable OAuth and create an approved OAuth 1.0a client")
 	f.StringVar(&flags.oauthName, "oauth-name", "Local development client", "OAuth client name")
 	f.StringVar(&flags.oauthDescription, "oauth-description", "OAuth client created by mwarchiver restore", "OAuth client description")
 	f.StringVar(&flags.oauthVersion, "oauth-version", "1.0", "OAuth client application version")
 	f.StringVar(&flags.oauthCallback, "oauth-callback", "", "OAuth callback URL")
 	f.StringSliceVar(&flags.oauthGrants, "oauth-grant", []string{"basic"}, "OAuth grant; may be repeated")
-	f.BoolVar(&flags.forceSettings, "force-settings", false, "replace an existing checkout LocalSettings.php")
 	f.BoolVar(&flags.nonInteractive, "non-interactive", false, "use flags and defaults without prompting")
 	f.BoolVar(&flags.prepareOnly, "prepare-only", false, "generate configuration and secrets without starting containers")
 	f.BoolVar(&flags.skipImport, "skip-import", false, "skip the XML import when retrying a later restore stage")
@@ -260,16 +228,6 @@ func promptRestoreOptions(cmd *cobra.Command, reader *bufio.Reader, options *res
 		}
 		options.Target = restorer.Target(value)
 	}
-	if !cmd.Flags().Changed("mediawiki-dir") {
-		options.MediaWikiDir, err = promptString(
-			cmd, reader,
-			"52poke/mediawiki checkout path (blank uses the published image)",
-			options.MediaWikiDir,
-		)
-		if err != nil {
-			return err
-		}
-	}
 	if !cmd.Flags().Changed("bind-address") {
 		options.BindAddress, err = promptString(cmd, reader, "Host IP address on which to expose the wiki", options.BindAddress)
 		if err != nil {
@@ -313,7 +271,7 @@ func promptRestoreOptions(cmd *cobra.Command, reader *bufio.Reader, options *res
 		}
 	}
 	if !cmd.Flags().Changed("eventbus-url") {
-		options.EventBusURL, err = promptString(cmd, reader, "Timburr/EventBus endpoint (blank disables EventBus and Kafka)", options.EventBusURL)
+		options.EventBusURL, err = promptString(cmd, reader, "Timburr/EventBus endpoint (blank disables EventBus and NATS JetStream)", options.EventBusURL)
 		if err != nil {
 			return err
 		}

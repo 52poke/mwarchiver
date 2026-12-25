@@ -19,7 +19,7 @@ func TestRestoreWizardPromptsForBindAddress(t *testing.T) {
 	stateDir := filepath.Join(root, "state")
 	command := newRestoreCommand()
 	command.SetArgs([]string{dumpPath, "--prepare-only", "--state-dir", stateDir})
-	command.SetIn(strings.NewReader("\n\n192.0.2.25\n\n\n\n\n"))
+	command.SetIn(strings.NewReader("\n192.0.2.25\n\n\n\n\n\n"))
 	var output bytes.Buffer
 	var errors bytes.Buffer
 	command.SetOut(&output)
